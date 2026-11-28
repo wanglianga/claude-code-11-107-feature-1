@@ -53,3 +53,37 @@ class DisposalConfirmIn(BaseModel):
 
 class AdvanceIn(BaseModel):
     seconds: int = Field(ge=1, le=7200)
+
+
+# ---------------- 跨工位工作区 ----------------
+
+class JobIdsIn(BaseModel):
+    job_ids: list[int] = Field(min_length=1)
+
+
+class ScrapBatchIn(BaseModel):
+    batch_code: str = Field(min_length=1, max_length=32)
+    reason: str = Field(default="", max_length=256)
+
+
+class ReworkIdIn(BaseModel):
+    rework_id: int
+
+
+class PlatingIn(BaseModel):
+    work_item_id: int
+
+
+class PlatingReturnIn(BaseModel):
+    record_id: int
+
+
+class DowntimeIn(BaseModel):
+    station: str = Field(pattern="^(HOT|STM|CLD)$")
+    start_at: int = Field(ge=0)
+    end_at: int = Field(ge=1)
+    reason: str = Field(default="", max_length=256)
+
+
+class BatchCodeIn(BaseModel):
+    batch_code: str = Field(min_length=1, max_length=32)

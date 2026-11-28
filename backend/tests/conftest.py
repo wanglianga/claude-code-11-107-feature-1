@@ -13,6 +13,13 @@ from app.main import app  # noqa: E402
 TABLES = [
     "idempotency_records",
     "event_log",
+    "plating_usages",
+    "plating_records",
+    "rework_tasks",
+    "station_downtimes",
+    "component_batches",
+    "component_jobs",
+    "recipe_components",
     "disposal_tasks",
     "work_items",
     "order_lines",

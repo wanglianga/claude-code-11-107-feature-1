@@ -90,6 +90,12 @@ def available(dish: Dish) -> int:
     return dish.daily_total - dish.reserved - dish.consumed
 
 
+def _cancel_item_components(db, item: WorkItem, ts: int):
+    """整份取消时联动取消其未开做组件任务；已持有批号不回库、转处置留痕。"""
+    from . import workshop
+    workshop.cancel_jobs_for_item(db, item, ts)
+
+
 # ---------------- 顾客侧 ----------------
 
 def create_session(db, physical_table_no: str, ts: int) -> DiningSession:
@@ -176,17 +182,20 @@ def confirm_order(db, session_id: int, payload: dict, ts: int) -> OrderRound:
         # 预留份量
         dish.reserved += l["qty"]
         for seq in range(1, l["qty"] + 1):
-            db.add(
-                WorkItem(
-                    code=f"WI-S{session.id}L{line_no}-{seq}",
-                    line_id=line.id,
-                    session_id=session.id,
-                    round_id=rnd.id,
-                    station=dish.station,
-                    seq=seq,
-                    status=QUEUED,
-                )
+            wi = WorkItem(
+                code=f"WI-S{session.id}L{line_no}-{seq}",
+                line_id=line.id,
+                session_id=session.id,
+                round_id=rnd.id,
+                station=dish.station,
+                seq=seq,
+                status=QUEUED,
             )
+            db.add(wi)
+            db.flush()
+            # 按菜谱派生跨工位组件任务（单组件菜也有一个主件任务）
+            from . import workshop
+            workshop.ensure_jobs_for_work_item(db, wi)
         log_event(db, ts, "order.confirmed", "customer", session.id,
                   {"round": round_no, "line_no": line_no, "dish": dish.code, "qty": l["qty"]})
     db.flush()
@@ -213,6 +222,7 @@ def cancel_line(db, line_id: int, ts: int) -> OrderLine:
     dish = db.scalar(select(Dish).where(Dish.code == line.dish_code).with_for_update())
     for item in items:
         item.status = CANCELLED
+        _cancel_item_components(db, item, ts)
     dish.reserved -= len(items)
     line.status = "cancelled"
     log_event(db, ts, "line.cancelled", "customer", line.session_id,
@@ -244,6 +254,7 @@ def reduce_line(db, line_id: int, new_qty: int, ts: int) -> OrderLine:
     dish = db.scalar(select(Dish).where(Dish.code == line.dish_code).with_for_update())
     for item in tail:
         item.status = CANCELLED
+        _cancel_item_components(db, item, ts)
     dish.reserved -= remove
     line.qty = new_qty
     log_event(db, ts, "line.reduced", "customer", line.session_id,
@@ -272,8 +283,12 @@ def withdraw_line(db, line_id: int, staff: Staff, ts: int) -> dict:
             item.status = CANCELLED
             dish.reserved -= 1
             released += 1
+            _cancel_item_components(db, item, ts)
         elif item.status in (COOKING, READY, SERVING):
             item.status = DISPOSAL
+            # 撤行：终结组件任务、held 批号报废不回库且不补做
+            from . import workshop
+            workshop.withdraw_item_components(db, item, ts)
             db.add(DisposalTask(
                 work_item_id=item.id,
                 session_id=line.session_id,
@@ -305,6 +320,26 @@ def _lock_item(db, item_id: int) -> WorkItem:
     return item
 
 
+def _component_job_ids(db, item: WorkItem) -> list[int]:
+    from . import workshop
+    from ..models import ComponentJob
+    rows = db.scalars(select(ComponentJob).where(ComponentJob.work_item_id == item.id)).all()
+    return [j.id for j in rows]
+
+
+def mark_item_ready_after_plating(db, item: WorkItem, ts: int):
+    """多组件菜装盘成功后，整份转为做好待传，并套用齐套暂存规则。"""
+    item.status = READY
+    if item.ready_at is None:
+        item.ready_at = ts
+    dish = db.scalar(select(Dish).where(Dish.code == db.get(OrderLine, item.line_id).dish_code))
+    # 整菜等待截止取装盘完成时刻 + 菜单等待规则
+    item.ready_deadline = ts + dish.max_wait_seconds
+    log_event(db, ts, "item.ready", "plating", item.session_id,
+              {"code": item.code, "via": "plating", "deadline": item.ready_deadline})
+    _release_held(db, item.round_id)
+
+
 def start_items(db, item_ids: list[int], staff: Staff, ts: int) -> dict:
     if staff.role != "chef":
         raise DomainError(403, "仅厨师可开做")
@@ -318,6 +353,19 @@ def start_items(db, item_ids: list[int], staff: Staff, ts: int) -> dict:
             continue
         if item.status != QUEUED:
             raise DomainError(409, f"{item.code} 状态为 {item.status}，不能开做")
+        from . import workshop
+        from ..models import ComponentJob
+        jobs = db.scalars(select(ComponentJob).where(
+            ComponentJob.work_item_id == item.id,
+            ComponentJob.station == staff.station,
+        )).all()
+        if jobs:
+            # 组件工作流：开做本工位的组件任务（内部完成预留转耗用与停用校验）
+            res = workshop.start_jobs(db, [j.id for j in jobs], staff, ts)
+            started.extend(res["started"])
+            skipped.extend(res["skipped"])
+            continue
+        # 兼容路径（理论上每份都有组件任务）
         dish = db.scalar(select(Dish).where(Dish.code == db.get(OrderLine, item.line_id).dish_code).with_for_update())
         # 预留转实际耗用
         dish.reserved -= 1
@@ -334,10 +382,41 @@ def start_items(db, item_ids: list[int], staff: Staff, ts: int) -> dict:
 
 def complete_items(db, item_ids: list[int], staff: Staff | None, ts: int,
                    actor: str = "chef") -> dict:
-    """做好确认：必须已到制作耗时。staff=None 表示模拟器系统动作。"""
+    """做好确认：单组件菜经组件任务完成即整份做好；多组件菜须走装盘，不允许直接做好。"""
     ready_codes = []
+    affected_rounds = set()
     for item_id in item_ids:
         item = _lock_item(db, item_id)
+        from ..models import ComponentJob
+        jobs = db.scalars(select(ComponentJob).where(ComponentJob.work_item_id == item.id)).all()
+        if jobs:
+            from . import workshop
+            multi = len({j.component_code for j in jobs}) > 1
+            if multi:
+                raise DomainError(
+                    409,
+                    f"{item.code} 是跨工位主配件菜，不能直接确认做好，须在齐套台领齐组件后装盘",
+                )
+            # 单组件：委托组件完成，再把整份置为做好待传
+            target = [j.id for j in jobs if j.status == "cooking"]
+            if target:
+                workshop.complete_jobs(db, target, staff, ts, actor=actor)
+            db.refresh(item)
+            if item.status == COOKING:
+                item.status = READY
+                item.ready_at = ts
+                dish = db.scalar(select(Dish).where(
+                    Dish.code == db.get(OrderLine, item.line_id).dish_code).with_for_update())
+                item.ready_deadline = ts + dish.max_wait_seconds
+                workshop.consume_single_component_batches(db, item, ts)
+                ready_codes.append(item.code)
+                log_event(db, ts, "item.ready", actor, item.session_id,
+                          {"code": item.code, "via": "single_component",
+                           "deadline": item.ready_deadline})
+            elif item.status == READY:
+                ready_codes.append(item.code)
+            affected_rounds.add(item.round_id)
+            continue
         if staff is not None:
             if staff.role != "chef" or item.station != staff.station:
                 raise DomainError(403, f"无权在 {item.station} 工位确认 {item.code} 做好")
@@ -356,21 +435,38 @@ def complete_items(db, item_ids: list[int], staff: Staff | None, ts: int,
         ready_codes.append(item.code)
         log_event(db, ts, "item.ready", actor, item.session_id,
                   {"code": item.code, "deadline": item.ready_deadline})
-    # 齐套/分次放行
-    round_ids = {db.get(WorkItem, iid).round_id for iid in item_ids}
-    for rid in round_ids:
+        affected_rounds.add(item.round_id)
+    for rid in affected_rounds:
         _release_held(db, rid)
     return {"ready": ready_codes}
 
 
 def auto_complete_due(db, ts: int) -> dict:
-    """模拟器：把所有到时的制作中工作项一次做好。"""
-    due = db.scalars(
-        select(WorkItem).where(WorkItem.status == COOKING, WorkItem.cook_due_at <= ts)
-    ).all()
-    if not due:
-        return {"ready": []}
-    return complete_items(db, [i.id for i in due], None, ts, actor="simulator")
+    """模拟器：先把到时的组件任务做好，再把单组件菜的整份转做好；多组件菜等待装盘。"""
+    from . import workshop
+    made = workshop.auto_complete_jobs(db, ts)
+    # 单组件菜：组件已 done 且整份仍 cooking 的，自动转做好
+    from ..models import ComponentJob
+    cooking_items = db.scalars(select(WorkItem).where(WorkItem.status == COOKING)).all()
+    auto_ready = list(made["ready"])
+    for item in cooking_items:
+        jobs = db.scalars(select(ComponentJob).where(ComponentJob.work_item_id == item.id)).all()
+        codes = {j.component_code for j in jobs}
+        if len(codes) > 1:
+            continue  # 多组件菜不自动做好，须装盘
+        if jobs and all(j.status == workshop.JOB_DONE for j in jobs):
+            item.status = READY
+            item.ready_at = ts
+            dish = db.scalar(select(Dish).where(
+                Dish.code == db.get(OrderLine, item.line_id).dish_code).with_for_update())
+            item.ready_deadline = ts + dish.max_wait_seconds
+            workshop.consume_single_component_batches(db, item, ts)
+            auto_ready.append(item.code)
+            log_event(db, ts, "item.ready", "simulator", item.session_id,
+                      {"code": item.code, "via": "single_component",
+                       "deadline": item.ready_deadline})
+            _release_held(db, item.round_id)
+    return {"ready": auto_ready}
 
 
 def _release_held(db, round_id: int):

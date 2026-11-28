@@ -17,16 +17,23 @@ from .models import (
 )
 from .schemas import (
     AdvanceIn,
+    BatchCodeIn,
     ConfirmIn,
     DisposalConfirmIn,
+    DowntimeIn,
     ItemIdsIn,
+    JobIdsIn,
     LoginIn,
     ModifyLineIn,
+    PlatingIn,
+    PlatingReturnIn,
+    ReworkIdIn,
+    ScrapBatchIn,
     SessionIn,
 )
 from .security import current_staff, issue_token
 from .seed import seed
-from .services import domain
+from .services import domain, workshop
 from .services.domain import DomainError, idem_get, idem_put
 
 app = FastAPI(
@@ -93,11 +100,17 @@ def clock(db=Depends(get_db)):
 @app.post("/api/clock/advance", tags=["clock"])
 def clock_advance(body: AdvanceIn, db=Depends(get_db)):
     ts = advance(db, body.seconds)
-    # 推进后处理超时转处置，并自动把到时的制作中菜品做好
+    # 推进后处理：到时组件自动做好、单组件整份转做好、组件批号等待上限报废、成品超时处置
     made = domain.auto_complete_due(db, ts)
+    scrapped_batches = workshop.sweep_batch_timeouts(db, ts)
     disposed = domain.sweep_timeouts(db, ts)
     db.commit()
-    return {"now": ts, "auto_ready": made["ready"], "timeout_disposal_item_ids": disposed}
+    return {
+        "now": ts,
+        "auto_ready": made["ready"],
+        "scrapped_batch_ids": scrapped_batches,
+        "timeout_disposal_item_ids": disposed,
+    }
 
 
 # ---------------- 菜单 ----------------
@@ -387,3 +400,224 @@ def close_session(session_id: int, staff=Depends(current_staff), db=Depends(get_
 @app.get("/api/health", tags=["ops"])
 def health():
     return {"status": "ok"}
+
+
+# ---------------- 跨工位制作与装盘工作区 ----------------
+
+@app.get("/api/workshop/board", tags=["workshop"])
+def workshop_board(
+    station: str | None = Query(default=None),
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+):
+    # 厨师默认只看本工位；经理/传菜员可传 station 或看全局
+    view_station = staff.station if staff.role == "chef" and not station else station
+    return workshop.workshop_board(db, view_station, get_now(db))
+
+
+@app.get("/api/workshop/timeline", tags=["workshop"])
+def workshop_timeline(
+    session_id: int | None = Query(default=None),
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+):
+    return {"now": get_now(db), "jobs": workshop.workshop_timeline(db, session_id, get_now(db))}
+
+
+@app.get("/api/workshop/bench", tags=["workshop"])
+def plating_bench_list(
+    session_id: int | None = Query(default=None),
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+):
+    return {"now": get_now(db), "targets": workshop.list_plating_targets(db, session_id, get_now(db))}
+
+
+@app.get("/api/workshop/bench/{work_item_id}", tags=["workshop"])
+def plating_bench_one(work_item_id: int, staff=Depends(current_staff), db=Depends(get_db)):
+    item = db.get(WorkItem, work_item_id)
+    if item is None:
+        raise HTTPException(404, "工作项不存在")
+    return workshop.plating_bench(db, item, get_now(db))
+
+
+@app.post("/api/workshop/jobs/start", tags=["workshop"])
+def workshop_start_jobs(
+    body: JobIdsIn,
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
+    cached = idem_get(db, idempotency_key, _scope(staff))
+    if cached:
+        return cached[1]
+    try:
+        out = workshop.start_jobs(db, body.job_ids, staff, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    idem_put(db, idempotency_key, _scope(staff), 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.post("/api/workshop/jobs/complete", tags=["workshop"])
+def workshop_complete_jobs(
+    body: JobIdsIn,
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
+    cached = idem_get(db, idempotency_key, _scope(staff))
+    if cached:
+        return cached[1]
+    try:
+        out = workshop.complete_jobs(db, body.job_ids, staff, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    idem_put(db, idempotency_key, _scope(staff), 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.get("/api/workshop/batches", tags=["workshop"])
+def workshop_batches(staff=Depends(current_staff), db=Depends(get_db)):
+    from .models import ComponentBatch
+    rows = db.scalars(select(ComponentBatch).order_by(ComponentBatch.id.desc())).all()
+    now = get_now(db)
+    return [workshop._batch_out(db, b, now) for b in rows]
+
+
+@app.get("/api/workshop/batches/{batch_code}", tags=["workshop"])
+def workshop_batch(batch_code: str, staff=Depends(current_staff), db=Depends(get_db)):
+    try:
+        b = workshop.get_batch(db, batch_code)
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    return workshop._batch_out(db, b, get_now(db))
+
+
+@app.post("/api/workshop/batches/scrap", tags=["workshop"])
+def workshop_scrap_batch(
+    body: ScrapBatchIn,
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
+    cached = idem_get(db, idempotency_key, _scope(staff))
+    if cached:
+        return cached[1]
+    try:
+        out = workshop.scrap_batch(db, body.batch_code, body.reason, staff, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    idem_put(db, idempotency_key, _scope(staff), 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.get("/api/workshop/reworks", tags=["workshop"])
+def workshop_reworks(staff=Depends(current_staff), db=Depends(get_db)):
+    from .models import ReworkTask
+    rows = db.scalars(select(ReworkTask).order_by(ReworkTask.id.desc())).all()
+    return [workshop._rework_out(db, r) for r in rows]
+
+
+@app.post("/api/workshop/reworks/start", tags=["workshop"])
+def workshop_start_rework(
+    body: ReworkIdIn,
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
+    cached = idem_get(db, idempotency_key, _scope(staff))
+    if cached:
+        return cached[1]
+    try:
+        out = workshop.start_rework(db, body.rework_id, staff, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    idem_put(db, idempotency_key, _scope(staff), 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.get("/api/workshop/plating/records", tags=["workshop"])
+def workshop_plating_records(staff=Depends(current_staff), db=Depends(get_db)):
+    rows = db.scalars(select(PlatingRecord).order_by(PlatingRecord.id.desc())).all()
+    return [serializers.plating_record_out(db, r) for r in rows]
+
+
+@app.get("/api/workshop/plating/returns", tags=["workshop"])
+def workshop_plating_returns(staff=Depends(current_staff), db=Depends(get_db)):
+    rows = workshop.list_failed_returns(db)
+    return [serializers.plating_record_out(db, r) for r in rows]
+
+
+@app.post("/api/workshop/plating/attempt", tags=["workshop"])
+def workshop_plate(
+    body: PlatingIn,
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
+    cached = idem_get(db, idempotency_key, _scope(staff))
+    if cached:
+        return cached[1]
+    try:
+        out = workshop.attempt_plating(db, body.work_item_id, staff, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    idem_put(db, idempotency_key, _scope(staff), 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.post("/api/workshop/plating/returns/review", tags=["workshop"])
+def workshop_review_return(
+    body: PlatingReturnIn,
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
+    cached = idem_get(db, idempotency_key, _scope(staff))
+    if cached:
+        return cached[1]
+    try:
+        out = workshop.review_plating_return(db, body.record_id, staff, get_now(db))
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    idem_put(db, idempotency_key, _scope(staff), 200, out, get_now(db))
+    db.commit()
+    return out
+
+
+@app.get("/api/workshop/downtimes", tags=["workshop"])
+def workshop_downtimes(staff=Depends(current_staff), db=Depends(get_db)):
+    now = get_now(db)
+    return [
+        {"id": d.id, "station": d.station, "start_at": d.start_at, "end_at": d.end_at,
+         "reason": d.reason, "active": d.start_at <= now < d.end_at}
+        for d in workshop.list_downtimes(db)
+    ]
+
+
+@app.post("/api/workshop/downtimes", tags=["workshop"])
+def workshop_add_downtime(
+    body: DowntimeIn,
+    staff=Depends(current_staff),
+    db=Depends(get_db),
+    idempotency_key: str | None = Header(default=None),
+):
+    cached = idem_get(db, idempotency_key, _scope(staff))
+    if cached:
+        return cached[1]
+    try:
+        d = workshop.add_downtime(
+            db, body.station, body.start_at, body.end_at, body.reason, staff, get_now(db)
+        )
+    except DomainError as e:
+        raise HTTPException(e.status_code, e.detail)
+    out = {"id": d.id, "station": d.station, "start_at": d.start_at, "end_at": d.end_at}
+    idem_put(db, idempotency_key, _scope(staff), 200, out, get_now(db))
+    db.commit()
+    return out

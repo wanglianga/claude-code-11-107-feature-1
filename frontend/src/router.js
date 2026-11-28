@@ -6,6 +6,7 @@ import CustomerView from './views/CustomerView.vue'
 import KitchenView from './views/KitchenView.vue'
 import RunnerView from './views/RunnerView.vue'
 import ManagerView from './views/ManagerView.vue'
+import WorkshopView from './views/WorkshopView.vue'
 
 const routes = [
   { path: '/', redirect: '/customer' },
@@ -14,6 +15,7 @@ const routes = [
   { path: '/kitchen', component: KitchenView, meta: { role: 'chef' } },
   { path: '/runner', component: RunnerView, meta: { role: 'runner' } },
   { path: '/manager', component: ManagerView, meta: { role: 'manager' } },
+  { path: '/workshop', component: WorkshopView, meta: { auth: true } },
 ]
 
 export const router = createRouter({
@@ -27,6 +29,9 @@ router.beforeEach((to) => {
     if (store.staff.role !== to.meta.role) {
       return { path: '/login', query: { redirect: to.fullPath } }
     }
+  }
+  if (to.meta.auth && !store.staff) {
+    return { path: '/login', query: { redirect: to.fullPath } }
   }
   return true
 })

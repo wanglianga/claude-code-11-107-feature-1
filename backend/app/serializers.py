@@ -8,6 +8,9 @@ from .models import (
     DiningSession,
     OrderLine,
     OrderRound,
+    PlatingRecord,
+    PlatingUsage,
+    RecipeComponent,
     Staff,
     WorkItem,
 )
@@ -24,6 +27,19 @@ def staff_out(s: Staff) -> dict:
     }
 
 
+def recipe_out(rc: RecipeComponent) -> dict:
+    return {
+        "component_code": rc.component_code,
+        "component_name": rc.component_name,
+        "role": rc.role,
+        "station": rc.station,
+        "cook_seconds": rc.cook_seconds,
+        "qty_per_plate": rc.qty_per_plate,
+        "max_wait_seconds": rc.max_wait_seconds,
+        "seq": rc.seq,
+    }
+
+
 def dish_out(d: Dish) -> dict:
     return {
         "code": d.code,
@@ -37,6 +53,10 @@ def dish_out(d: Dish) -> dict:
         "available": available(d),
         "price": d.price,
         "spec_options": json.loads(d.spec_options),
+        "plate_seconds": d.plate_seconds,
+        "deadline_seconds": d.deadline_seconds,
+        "multi_component": len(d.components) > 1,
+        "components": [recipe_out(rc) for rc in d.components],
     }
 
 
@@ -66,6 +86,8 @@ def item_out(db, i: WorkItem) -> dict:
         "ready_deadline": i.ready_deadline,
         "handed_at": i.handed_at,
         "served_at": i.served_at,
+        "plated_at": i.plated_at,
+        "plating_record_id": i.plating_record_id,
         "started_by": started_by.name if started_by else None,
         "handed_by": handed_by.name if handed_by else None,
         "served_by": served_by.name if served_by else None,
@@ -145,6 +167,8 @@ def disposal_out(db, t: DisposalTask) -> dict:
     item = db.get(WorkItem, t.work_item_id)
     line = db.get(OrderLine, item.line_id)
     confirmer = db.get(Staff, t.confirmed_by) if t.confirmed_by else None
+    from .models import ComponentBatch
+    batch = db.get(ComponentBatch, t.batch_id) if t.batch_id else None
     return {
         "id": t.id,
         "work_item_code": item.code,
@@ -156,4 +180,37 @@ def disposal_out(db, t: DisposalTask) -> dict:
         "confirmed_at": t.confirmed_at,
         "confirmed_by": confirmer.name if confirmer else None,
         "note": t.note,
+        "component_code": t.component_code,
+        "batch_code": batch.code if batch else None,
+    }
+
+
+def plating_record_out(db, r: PlatingRecord) -> dict:
+    usages = db.scalars(select(PlatingUsage).where(
+        PlatingUsage.plating_record_id == r.id).order_by(PlatingUsage.id)).all()
+    from .models import ComponentBatch, Staff
+    acted = db.get(Staff, r.acted_by) if r.acted_by else None
+    return {
+        "id": r.id,
+        "code": r.code,
+        "work_item_id": r.work_item_id,
+        "dish_code": r.dish_code,
+        "attempt_no": r.attempt_no,
+        "status": r.status,
+        "plate_seconds": r.plate_seconds,
+        "started_at": r.started_at,
+        "finished_at": r.finished_at,
+        "shortage_detail": json.loads(r.shortage_detail or "[]"),
+        "note": r.note,
+        "acted_by": acted.name if acted else None,
+        "usages": [
+            {
+                "batch_code": db.get(ComponentBatch, u.batch_id).code,
+                "component_code": u.component_code,
+                "used_qty": u.used_qty,
+                "status": u.status,
+                "returned_qty": u.returned_qty,
+            }
+            for u in usages
+        ],
     }
